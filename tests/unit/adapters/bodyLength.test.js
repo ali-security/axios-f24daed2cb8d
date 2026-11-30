@@ -50,24 +50,15 @@ async function withUploadServer(run) {
 describe('encoded body length', function () {
   [
     { name: 'redirect-capable', options: {} },
-    { name: 'native', options: { maxRedirects: 0 }, limitsStreamedUploads: true },
+    { name: 'native', options: { maxRedirects: 0 } },
     { name: 'custom', options: { transport: http } },
   ].forEach(function (transport) {
-    // The 'limits <fixture> through the redirect-capable|custom transport' cases
-    // are not included: this version's HTTP adapter counts streamed upload bytes
-    // against maxBodyLength only on the native transport (maxRedirects === 0).
-    // follow-redirects counts string chunks by length and fails with
-    // ERR_FR_MAX_BODY_LENGTH_EXCEEDED, and a custom transport is not limited.
-    // That streamed-upload enforcement change is outside this fix.
-    (transport.limitsStreamedUploads
-      ? [
-          { name: 'multibyte strings', chunks: ['éé'] },
-          { name: 'surrogate pairs', chunks: ['😀'] },
-          { name: 'mixed chunks', chunks: ['a', 'é', Buffer.from('b')] },
-          { name: 'buffers', chunks: [Buffer.from('abcd')] },
-        ]
-      : []
-    ).forEach(function (fixture) {
+    [
+      { name: 'multibyte strings', chunks: ['éé'] },
+      { name: 'surrogate pairs', chunks: ['😀'] },
+      { name: 'mixed chunks', chunks: ['a', 'é', Buffer.from('b')] },
+      { name: 'buffers', chunks: [Buffer.from('abcd')] },
+    ].forEach(function (fixture) {
       it(
         'limits ' + fixture.name + ' through the ' + transport.name + ' transport',
         async function () {

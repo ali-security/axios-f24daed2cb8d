@@ -59,6 +59,70 @@ describe('utils::isX', () => {
     expect(utils.isPlainObject(Object.create({}))).toEqual(false);
   });
 
+  it('should ignore inherited symbol properties when validating plain Object', () => {
+    try {
+      Object.prototype[Symbol.iterator] = function* () {
+        yield ['x-injected', 'yes'];
+      };
+      Object.prototype[Symbol.toStringTag] = 'Custom';
+
+      expect(utils.isPlainObject({})).toEqual(true);
+      expect(utils.isPlainObject([])).toEqual(false);
+      expect(
+        utils.isPlainObject({
+          [Symbol.iterator]: function* () {
+            yield ['x-own', 'yes'];
+          },
+        })
+      ).toEqual(false);
+      expect(
+        utils.isPlainObject({
+          [Symbol.toStringTag]: 'Custom',
+        })
+      ).toEqual(false);
+    } finally {
+      delete Object.prototype[Symbol.iterator];
+      delete Object.prototype[Symbol.toStringTag];
+    }
+  });
+
+  it('should not read polluted Object.prototype iterator accessors for safe iterable checks', () => {
+    let accessed = false;
+
+    try {
+      Object.defineProperty(Object.prototype, Symbol.iterator, {
+        configurable: true,
+        get() {
+          accessed = true;
+          throw new Error('polluted iterator accessor');
+        }
+      });
+
+      expect(utils.isSafeIterable({})).toEqual(false);
+      expect(accessed).toEqual(false);
+    } finally {
+      delete Object.prototype[Symbol.iterator];
+    }
+  });
+
+  it('should stop safe prototype-chain reads on cyclic Proxy prototypes', () => {
+    let calls = 0;
+    let proxy;
+    proxy = new Proxy({}, {
+      getPrototypeOf() {
+        calls += 1;
+        if (calls > 5) {
+          throw new Error('cycled');
+        }
+        return proxy;
+      }
+    });
+
+    expect(utils.hasOwnInPrototypeChain(proxy, 'missing')).toEqual(false);
+    expect(utils.getSafeProp(proxy, 'missing')).toEqual(undefined);
+    expect(calls).toBeLessThanOrEqual(2);
+  });
+
   it('should treat plain objects as plain when Object.prototype[Symbol.iterator] is polluted', () => {
     Object.defineProperty(Object.prototype, Symbol.iterator, {
       configurable: true,
