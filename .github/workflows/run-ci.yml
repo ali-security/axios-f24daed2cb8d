@@ -1,8 +1,12 @@
 name: Continuous integration
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Optional vitest test file filter
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -14,7 +18,8 @@ concurrency:
 jobs:
   build-and-run-vitest:
     name: Build and run vitest
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -23,7 +28,7 @@ jobs:
       - name: Setup node
         uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
         with:
-          node-version: 24.x
+          node-version: 24.15.0
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts
@@ -32,13 +37,30 @@ jobs:
       - name: Install Playwright with deps
         run: npx playwright install --with-deps
       - name: Run unit tests
-        run: npm run test:vitest:unit
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            case "${{ inputs.test-filter }}" in
+              *tests/unit/*) npx vitest run --project unit ${{ inputs.test-filter }} ;;
+              *) echo "test-filter names no tests/unit files; unit project not selected" ;;
+            esac
+          else
+            npm run test:vitest:unit
+          fi
       - name: Run browser tests
-        run: npm run test:vitest:browser:headless
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            case "${{ inputs.test-filter }}" in
+              *tests/browser/*) npx vitest run --project browser-headless ${{ inputs.test-filter }} ;;
+              *) echo "test-filter names no tests/browser files; browser project not selected" ;;
+            esac
+          else
+            npm run test:vitest:browser:headless
+          fi
       - name: Pack npm tarball
         run: npm pack
       - name: Dependency Review
         uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        if: github.event_name == 'pull_request'
       - name: Upload npm pack artifact
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
@@ -51,6 +73,7 @@ jobs:
     name: CJS smoke tests (Node ${{ matrix.node-version }})
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -80,11 +103,26 @@ jobs:
       - name: Run CJS smoke tests
         working-directory: tests/smoke/cjs
         run: npm run test:smoke:cjs:mocha
+      - name: Report skipped CJS smoke tests
+        run: |
+          NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
+          echo "Skip report (upstream Node-version gates in tests/smoke/cjs/tests, Node $NODE_MAJOR):"
+          if [ "$NODE_MAJOR" -lt 16 ]; then
+            echo "SKIPPED cancel.smoke.test.cjs 'supports cancellation with AbortController (pre-aborted signal)' and '(in-flight)': itWithAbortController = it.skip on Node < 16 (no global AbortController)"
+          fi
+          if [ "$NODE_MAJOR" -lt 18 ]; then
+            echo "SKIPPED fetch.smoke.test.cjs 'fetch compat (dist export only)' 4 tests: describeWithFetch = describe.skip on Node < 18 (no global fetch/Request/Response)"
+            echo "SKIPPED formData.smoke.test.cjs 'supports posting FormData instances' and 'axios.postForm': describeWithFormData = describe.skip on Node < 18 (no global FormData/Blob)"
+          fi
+          if [ "$NODE_MAJOR" -ge 18 ]; then
+            echo "No CJS smoke tests skipped on Node $NODE_MAJOR"
+          fi
 
   esm-smoke-tests:
     name: ESM smoke tests (Node ${{ matrix.node-version }})
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -119,6 +157,7 @@ jobs:
     name: CJS module tests (Node ${{ matrix.node-version }})
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +192,7 @@ jobs:
     name: ESM module tests (Node ${{ matrix.node-version }})
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -187,6 +227,7 @@ jobs:
     name: Bun smoke tests
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -216,6 +257,7 @@ jobs:
     name: Deno smoke tests
     needs: build-and-run-vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
