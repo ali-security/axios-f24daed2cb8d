@@ -19,6 +19,67 @@ describe('helpers::toFormData', () => {
     };
   };
 
+  it('should ignore a visitor inherited only from Object.prototype', () => {
+    let called = false;
+    Object.prototype.visitor = () => {
+      called = true;
+      return false;
+    };
+
+    try {
+      const formData = createRNFormDataSpy();
+      toFormData({ field: 'value' }, formData);
+
+      assert.strictEqual(called, false);
+      assert.deepStrictEqual(formData.calls, [['field', 'value']]);
+    } finally {
+      delete Object.prototype.visitor;
+    }
+  });
+
+  it('should ignore maxDepth inherited only from Object.prototype', () => {
+    Object.prototype.maxDepth = 0;
+
+    try {
+      const formData = createRNFormDataSpy();
+      assert.doesNotThrow(() => toFormData({ nested: { field: 'value' } }, formData));
+      assert.deepStrictEqual(formData.calls, [['nested[field]', 'value']]);
+    } finally {
+      delete Object.prototype.maxDepth;
+    }
+  });
+
+  it('should ignore dots and metaTokens inherited only from Object.prototype', () => {
+    Object.prototype.dots = true;
+    Object.prototype.metaTokens = false;
+
+    try {
+      const formData = createRNFormDataSpy();
+      toFormData({ nested: { field: 'value' }, 'meta{}': { a: 1 } }, formData);
+
+      assert.deepStrictEqual(formData.calls, [
+        ['nested[field]', 'value'],
+        ['meta{}', '{"a":1}'],
+      ]);
+    } finally {
+      delete Object.prototype.dots;
+      delete Object.prototype.metaTokens;
+    }
+  });
+
+  it('should still honor own options when Object.prototype is polluted', () => {
+    Object.prototype.dots = false;
+
+    try {
+      const formData = createRNFormDataSpy();
+      toFormData({ nested: { field: 'value' } }, formData, { dots: true });
+
+      assert.deepStrictEqual(formData.calls, [['nested.field', 'value']]);
+    } finally {
+      delete Object.prototype.dots;
+    }
+  });
+
   it('should convert a flat object to FormData', () => {
     const data = {
       foo: 'bar',

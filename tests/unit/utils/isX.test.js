@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import vm from 'node:vm';
 import utils from '../../../lib/utils.js';
 
 describe('utils::isX', () => {
@@ -56,6 +57,193 @@ describe('utils::isX', () => {
     expect(utils.isPlainObject([])).toEqual(false);
     expect(utils.isPlainObject(null)).toEqual(false);
     expect(utils.isPlainObject(Object.create({}))).toEqual(false);
+  });
+
+  it('should treat plain objects as plain when Object.prototype[Symbol.iterator] is polluted', () => {
+    Object.defineProperty(Object.prototype, Symbol.iterator, {
+      configurable: true,
+      writable: true,
+      value: function* () {
+        yield ['x', '1'];
+      },
+    });
+
+    try {
+      expect(utils.isPlainObject({ a: 1 })).toEqual(true);
+    } finally {
+      delete Object.prototype[Symbol.iterator];
+    }
+  });
+
+  it('should keep treating objects with an own or class iterator as non-plain', () => {
+    const own = { a: 1 };
+    own[Symbol.iterator] = function* () {};
+
+    expect(utils.isPlainObject(own)).toEqual(false);
+    expect(utils.isPlainObject(new Map())).toEqual(false);
+    expect(utils.isPlainObject(Object.create({}))).toEqual(false);
+  });
+
+  it('should ignore an iterator inherited from a terminal null-prototype boundary', () => {
+    // A terminal application template is indistinguishable from a mutated
+    // foreign Object.prototype, so its inherited members fail closed.
+    const proto = Object.create(null);
+    proto[Symbol.iterator] = function* () {
+      yield ['x', '1'];
+    };
+
+    expect(utils.isPlainObject(Object.create(proto))).toEqual(true);
+  });
+
+  it('should ignore members inherited only from Object.prototype', () => {
+    Object.prototype.polluted = 'yes';
+
+    try {
+      const source = { own: 'value' };
+
+      expect(utils.hasOwnInPrototypeChain(source, 'polluted')).toEqual(false);
+      expect(utils.getSafeProp(source, 'polluted')).toEqual(undefined);
+      expect(utils.getSafeProp(source, 'own')).toEqual('value');
+
+      const flattened = utils.toSafeFlatObject(source);
+
+      expect(flattened).not.toBe(source);
+      expect(Object.getPrototypeOf(flattened)).toEqual(null);
+      expect(flattened.own).toEqual('value');
+      expect('polluted' in flattened).toEqual(false);
+    } finally {
+      delete Object.prototype.polluted;
+    }
+  });
+
+  it('should ignore members inherited from a foreign realm Object.prototype', () => {
+    const source = vm.runInNewContext("Object.prototype.polluted = 'yes'; ({ own: 'value' });");
+
+    expect(utils.getSafeProp(source, 'polluted')).toEqual(undefined);
+    expect(utils.getSafeProp(source, 'own')).toEqual('value');
+
+    const flattened = utils.toSafeFlatObject(source);
+
+    expect(flattened.own).toEqual('value');
+    expect('polluted' in flattened).toEqual(false);
+  });
+
+  it('should keep class and template members below the shared prototype', () => {
+    class Template {
+      get accessor() {
+        return 'accessor';
+      }
+
+      method() {
+        return 'method';
+      }
+    }
+
+    const instance = new Template();
+    instance.own = 'value';
+
+    expect(utils.getSafeProp(instance, 'accessor')).toEqual('accessor');
+    expect(utils.getSafeProp(instance, 'own')).toEqual('value');
+
+    const flattened = utils.toSafeFlatObject(instance);
+
+    expect(Object.getPrototypeOf(flattened)).toEqual(null);
+    expect(flattened.own).toEqual('value');
+    expect(flattened.accessor).toEqual('accessor');
+    expect(flattened.method()).toEqual('method');
+    expect(Object.prototype.hasOwnProperty.call(flattened, 'constructor')).toEqual(false);
+  });
+
+  it('should return non-object values unchanged from safe prototype helpers', () => {
+    expect(utils.toSafeFlatObject(undefined)).toEqual(undefined);
+    expect(utils.toSafeFlatObject(null)).toEqual(null);
+    expect(utils.toSafeFlatObject('str')).toEqual('str');
+    expect(utils.getSafeProp(null, 'x')).toEqual(undefined);
+  });
+
+  it('should stop safe prototype flattening on cyclic Proxy prototypes', () => {
+    let calls = 0;
+    let proxy;
+    proxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          calls += 1;
+          if (calls > 1) {
+            throw new Error('cycled');
+          }
+          return proxy;
+        },
+      }
+    );
+
+    expect(Object.keys(utils.toSafeFlatObject(proxy))).toEqual([]);
+    expect(calls).toEqual(1);
+  });
+
+  it('should preserve null-prototype sources but exclude terminal templates', () => {
+    const root = Object.create(null);
+    root.own = 'preserved';
+
+    expect(utils.getSafeProp(root, 'own')).toEqual('preserved');
+    expect(utils.toSafeFlatObject(root)).toBe(root);
+
+    const template = Object.create(null);
+    template.inherited = 'excluded';
+
+    const source = Object.create(template);
+    source.own = 'preserved';
+
+    expect(utils.getSafeProp(source, 'own')).toEqual('preserved');
+    expect(utils.getSafeProp(source, 'inherited')).toEqual(undefined);
+
+    const flattened = utils.toSafeFlatObject(source);
+
+    expect(flattened.own).toEqual('preserved');
+    expect(Object.prototype.hasOwnProperty.call(flattened, 'inherited')).toEqual(false);
+  });
+
+  it('should materialize immutable null-prototype sources', () => {
+    const source = Object.freeze(Object.assign(Object.create(null), { own: 'preserved' }));
+    const flattened = utils.toSafeFlatObject(source);
+
+    expect(flattened).not.toBe(source);
+    expect(Object.getPrototypeOf(flattened)).toEqual(null);
+    expect(flattened.own).toEqual('preserved');
+    expect(Object.isFrozen(flattened)).toEqual(false);
+  });
+
+  it('should materialize and filter unsafe keys from null-prototype sources', () => {
+    const source = Object.create(null);
+    source.safe = 'preserved';
+    Object.defineProperty(source, '__proto__', {
+      value: 'excluded',
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    source.constructor = 'excluded';
+    source.prototype = 'excluded';
+
+    const flattened = utils.toSafeFlatObject(source);
+
+    expect(flattened).not.toBe(source);
+    expect(flattened.safe).toEqual('preserved');
+    expect(Object.prototype.hasOwnProperty.call(flattened, '__proto__')).toEqual(false);
+    expect(Object.prototype.hasOwnProperty.call(flattened, 'constructor')).toEqual(false);
+    expect(Object.prototype.hasOwnProperty.call(flattened, 'prototype')).toEqual(false);
+  });
+
+  it('should exclude symbols inherited from terminal null-prototype templates', () => {
+    const behavior = Symbol('behavior');
+    const template = Object.create(null);
+    template[behavior] = () => 'excluded';
+
+    const source = Object.create(template);
+    const flattened = utils.toSafeFlatObject(source);
+
+    expect(utils.getSafeProp(source, behavior)).toEqual(undefined);
+    expect(Object.prototype.hasOwnProperty.call(flattened, behavior)).toEqual(false);
   });
 
   it('should validate Date', () => {

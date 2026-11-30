@@ -3844,6 +3844,17 @@ describe('supports http with nodejs', () => {
         },
       });
 
+    // Resolve with the request outcome, or 'pending' once `ms` elapses, so test
+    // cleanup always runs even when a failed connection never settles.
+    const settleWithin = (promise, ms) =>
+      Promise.race([
+        promise.then(
+          () => 'resolved',
+          () => 'rejected'
+        ),
+        setTimeoutAsync(ms).then(() => 'pending'),
+      ]);
+
     it('should merge request http2Options with its instance config', async () => {
       const http2Axios = createHttp2Axios('https://localhost:8080');
 
@@ -3882,6 +3893,241 @@ describe('supports http with nodejs', () => {
         assert.deepStrictEqual(data, 'OK');
       } finally {
         await stopHTTPServer(server);
+      }
+    });
+
+    it('should use a custom DNS lookup for HTTP/2 connections', async () => {
+      const server = await startHTTPServer(
+        (req, res) => {
+          res.end('OK');
+        },
+        {
+          useHTTP2: true,
+          port: 0,
+        }
+      );
+      let lookupCalls = 0;
+
+      try {
+        const http2Axios = createHttp2Axios(`https://custom-host.axios:${server.address().port}`);
+        const { data } = await http2Axios.get('/', {
+          lookup: async () => {
+            lookupCalls++;
+            return '127.0.0.1';
+          },
+        });
+
+        assert.strictEqual(data, 'OK');
+        assert.ok(lookupCalls > 0);
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should not connect over HTTP/2 when the custom DNS lookup rejects the host', async () => {
+      let originRequests = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          originRequests++;
+          res.end('OK');
+        },
+        {
+          useHTTP2: true,
+          port: 0,
+        }
+      );
+      let lookupCalls = 0;
+
+      try {
+        const http2Axios = createHttp2Axios(`https://localhost:${server.address().port}`);
+
+        await assert.rejects(
+          http2Axios.get('/', {
+            timeout: 5000,
+            lookup: (hostname, options, cb) => {
+              lookupCalls++;
+              cb(new Error(`blocked host ${hostname}`));
+            },
+          }),
+          /blocked host localhost/
+        );
+
+        assert.ok(lookupCalls > 0);
+        assert.strictEqual(originRequests, 0);
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should reuse an HTTP/2 session with the same custom DNS lookup', async () => {
+      const server = await startHTTPServer(
+        (req, res) => {
+          res.end('OK');
+        },
+        {
+          useHTTP2: true,
+          port: 0,
+        }
+      );
+      let sessions = 0;
+      const lookup = async () => '127.0.0.1';
+
+      server.on('session', () => {
+        sessions++;
+      });
+
+      try {
+        const http2Axios = axios.create({
+          baseURL: `https://custom-host.axios:${server.address().port}`,
+          httpVersion: 2,
+          proxy: false,
+          lookup,
+          http2Options: {
+            rejectUnauthorized: false,
+            sessionTimeout: 10000,
+          },
+        });
+
+        await http2Axios.get('/one');
+        await http2Axios.get('/two');
+
+        assert.strictEqual(sessions, 1);
+      } finally {
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should send HTTP/2 requests to the configured proxy instead of the origin', async () => {
+      let originRequests = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          originRequests++;
+          res.end('origin');
+        },
+        {
+          useHTTP2: true,
+          port: 0,
+        }
+      );
+      let proxyConnections = 0;
+      const proxy = net.createServer((socket) => {
+        proxyConnections++;
+        socket.destroy();
+      });
+
+      await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+
+      try {
+        const http2Axios = createHttp2Axios(`https://localhost:${server.address().port}`);
+
+        const outcome = await settleWithin(
+          http2Axios.get('/', {
+            timeout: 5000,
+            proxy: {
+              protocol: 'https',
+              host: '127.0.0.1',
+              port: proxy.address().port,
+            },
+          }),
+          5000
+        );
+
+        assert.notStrictEqual(outcome, 'resolved', 'the request must not succeed via the origin');
+        assert.ok(proxyConnections > 0, 'the configured proxy must receive the connection');
+        assert.strictEqual(originRequests, 0, 'the origin must not be contacted directly');
+      } finally {
+        await new Promise((resolve) => proxy.close(resolve));
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should send HTTP/2 requests to an environment proxy instead of the origin', async () => {
+      const proxyEnvKeys = ['https_proxy', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY'];
+      const originalProxyEnv = Object.create(null);
+      let originRequests = 0;
+      const server = await startHTTPServer(
+        (req, res) => {
+          originRequests++;
+          res.end('origin');
+        },
+        {
+          useHTTP2: true,
+          port: 0,
+        }
+      );
+      let proxyConnections = 0;
+      const proxy = net.createServer((socket) => {
+        proxyConnections++;
+        socket.destroy();
+      });
+
+      await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+
+      for (const key of proxyEnvKeys) {
+        originalProxyEnv[key] = process.env[key];
+      }
+
+      process.env.https_proxy = `https://127.0.0.1:${proxy.address().port}`;
+      process.env.HTTPS_PROXY = `https://127.0.0.1:${proxy.address().port}`;
+      process.env.no_proxy = '';
+      process.env.NO_PROXY = '';
+
+      try {
+        const http2Axios = createHttp2Axios(`https://localhost:${server.address().port}`);
+
+        const outcome = await settleWithin(http2Axios.get('/', { timeout: 5000 }), 5000);
+
+        assert.notStrictEqual(outcome, 'resolved', 'the request must not succeed via the origin');
+        assert.ok(proxyConnections > 0, 'the environment proxy must receive the connection');
+        assert.strictEqual(originRequests, 0, 'the origin must not be contacted directly');
+      } finally {
+        for (const key of proxyEnvKeys) {
+          if (originalProxyEnv[key] === undefined) {
+            delete process.env[key];
+          } else {
+            process.env[key] = originalProxyEnv[key];
+          }
+        }
+
+        await new Promise((resolve) => proxy.close(resolve));
+        await stopHTTPServer(server);
+      }
+    });
+
+    it('should reject HTTP/2 connection failures without an uncaught session error', async () => {
+      await assert.rejects(
+        axios.get('https://127.0.0.1:1/', {
+          httpVersion: 2,
+          proxy: false,
+          timeout: 1000,
+          http2Options: {
+            rejectUnauthorized: false,
+          },
+        })
+      );
+    });
+
+    it('should reject a reset HTTP/2 session without an uncaught session error', async () => {
+      // Accepts a TCP connection and resets it: the HTTP/2 session fails during setup.
+      const bad = net.createServer((socket) => socket.destroy());
+
+      await new Promise((resolve) => bad.listen(0, '127.0.0.1', resolve));
+
+      try {
+        await assert.rejects(
+          axios.get(`https://127.0.0.1:${bad.address().port}/`, {
+            httpVersion: 2,
+            proxy: false,
+            timeout: 5000,
+            http2Options: {
+              rejectUnauthorized: false,
+            },
+          })
+        );
+
+        await setTimeoutAsync(200);
+      } finally {
+        await new Promise((resolve) => bad.close(resolve));
       }
     });
 
